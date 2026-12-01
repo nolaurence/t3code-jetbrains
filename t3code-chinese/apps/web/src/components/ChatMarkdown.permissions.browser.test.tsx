@@ -1,4 +1,3 @@
-import { RegistryContext } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
   EnvironmentId,
@@ -10,15 +9,13 @@ import {
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../test/render";
 import { useRightPanelStore } from "../rightPanelStore";
-import { appAtomRegistry } from "../rpc/atomRegistry";
-import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
 
 const state = vi.hoisted(() => ({
   allowed: true,
-  openIdeFile: vi.fn(),
   listeners: new Set<() => void>(),
   openEditor: vi.fn(),
   link: vi.fn(),
@@ -31,17 +28,6 @@ const state = vi.hoisted(() => ({
   pullRequests: [] as ThreadPullRequestLink[],
 }));
 
-vi.mock(import("../jetbrains"), async (original) => ({
-  ...(await original()),
-  jetBrainsHost: { surface: "editor", openPage: () => {}, openFile: state.openIdeFile },
-}));
-vi.mock(import("../state/primaryEnvironment"), async (original) => {
-  const { Atom } = await import("effect/reactivity");
-  return {
-    ...(await original()),
-    primaryEnvironmentIdAtom: Atom.make<EnvironmentId | null>(null).pipe(Atom.keepAlive),
-  };
-});
 vi.mock(import("../state/use-atom-query-runner"), async (original) => ({
   ...(await original()),
   useAtomQueryRunner: (() => state.search) as never,
@@ -110,6 +96,7 @@ vi.mock(import("../localApi"), async (original) => ({
       shell: { openExternal: state.openExternal },
     }) as never,
 }));
+vi.mock(import("../env"), async (original) => ({ ...(await original()), isElectron: true }));
 vi.mock(import("@t3tools/client-runtime/change-request-links"), async (original) => ({
   ...(await original()),
   resolvePullRequestPreviewTarget: () => null,
@@ -117,6 +104,7 @@ vi.mock(import("@t3tools/client-runtime/change-request-links"), async (original)
 }));
 
 import ChatMarkdown from "./ChatMarkdown";
+import { MarkdownFileLink } from "./chat/MarkdownFileLink";
 
 const threadRef = {
   environmentId: EnvironmentId.make("selected"),
@@ -143,7 +131,6 @@ const serverConfig = {
 function setup() {
   using stack = new DisposableStack();
   state.allowed = true;
-  state.openIdeFile.mockReset().mockResolvedValue(undefined);
   state.listeners.clear();
   state.pullRequests = [];
   state.openEditor.mockReset().mockResolvedValue(AsyncResult.success(undefined));
@@ -212,38 +199,18 @@ it("removes host actions after revocation while keeping file preview and copying
   expect(state.openEditor).not.toHaveBeenCalled();
 });
 
-it("opens file links and inline paths in the current IDE without modifiers", async () => {
-  using setupStack = setup();
-  const primary = primaryEnvironmentIdAtom as Parameters<
-    typeof appAtomRegistry.set<EnvironmentId | null>
-  >[0];
-  appAtomRegistry.set(primary, threadRef.environmentId);
-  setupStack.defer(() => appAtomRegistry.set(primary, null));
-  await using screen = await render(
-    <RegistryContext value={appAtomRegistry}>
-      <ChatMarkdown
-        cwd="/work"
-        threadRef={threadRef}
-        text="[Code](src/example.ts:8:3) and `docs/readme.md`"
-      />
-    </RegistryContext>,
-  );
-  const [code, readme] = screen.container.querySelectorAll("a");
-  await act(async () => code?.click());
-  await vi.waitFor(() =>
-    expect(state.openIdeFile).toHaveBeenNthCalledWith(1, {
-      path: "/work/src/example.ts",
-      line: 8,
-      column: 3,
-    }),
-  );
-  await act(async () => readme?.click());
-  await vi.waitFor(() =>
-    expect(state.openIdeFile).toHaveBeenNthCalledWith(2, { path: "/work/docs/readme.md" }),
-  );
-  expect(state.openFile).not.toHaveBeenCalled();
-  expect(state.openEditor).not.toHaveBeenCalled();
-});
+it.each(["[Docs](https://example.com/docs)", "[Readme](docs/readme.md)"])(
+  "tells the native menu for %s whether the keyboard opened it",
+  async (text) => {
+    using _setup = setup();
+    await using screen = await renderMarkdown(text);
+    screen.anchor().focus();
+    await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+    await vi.waitFor(() => expect(state.choose.mock.lastCall?.[2]).toBe("keyboard"));
+    await userEvent.click(screen.anchor(), { button: "right" });
+    await vi.waitFor(() => expect(state.choose.mock.lastCall?.[2]).toBe("mouse"));
+  },
+);
 
 it("does not launch an editor after revocation during a native context menu", async () => {
   using _setup = setup();
@@ -327,3 +294,49 @@ it.each(["link-to-thread", "unlink-from-thread"])(
     );
   },
 );
+
+it("preserves keyboard activation of a file-options button", async () => {
+  using _setup = setup();
+  await using screen = await render(
+    <MarkdownFileLink
+      environmentId={null}
+      href="readme.md"
+      targetPath="readme.md"
+      iconPath="readme.md"
+      workspaceRelativePath="readme.md"
+      panelPath={null}
+      label="Readme"
+      copyMarkdown="[Readme](readme.md)"
+      theme="dark"
+      onOpenInPanel={vi.fn()}
+      resolveDragPath={async () => "/work/readme.md"}
+      resolveCopyPaths={async () => ({ relativePath: "readme.md", fullPath: "/work/readme.md" })}
+      openInEditorMenuLabel="Open in editor"
+    />,
+  );
+  const button = screen.container.querySelector("button")!;
+  button.focus();
+  for (const key of ["{Enter}", " "]) {
+    await userEvent.keyboard(key);
+    await vi.waitFor(() => expect(state.choose.mock.lastCall?.[2]).toBe("keyboard"));
+    state.choose.mockClear();
+  }
+  await userEvent.click(button);
+  await vi.waitFor(() => expect(state.choose.mock.lastCall?.[2]).toBe("mouse"));
+});
+
+it("opens an editor link over the desktop bridge on a click and on a middle-click", async () => {
+  using _setup = setup();
+  const href = "vscode://file/work/docs/readme.md:3";
+  await using screen = await renderMarkdown(`[Open in editor](${href})`);
+  for (const [type, button] of [
+    ["click", 0],
+    ["auxclick", 1],
+  ] as const) {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, button });
+    await act(async () => screen.anchor().dispatchEvent(event));
+    expect(event.defaultPrevented).toBe(true);
+    expect(state.openExternal).toHaveBeenLastCalledWith(href);
+  }
+  expect(state.openExternal).toHaveBeenCalledTimes(2);
+});

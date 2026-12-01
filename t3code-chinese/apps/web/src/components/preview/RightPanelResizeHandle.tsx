@@ -34,17 +34,18 @@ export function RightPanelResizeHandle({
       aria-orientation="vertical"
       {...separatorProps}
       className={cn(
-        "group absolute inset-y-0 z-20 w-2 cursor-col-resize touch-none select-none any-pointer-coarse:w-4",
-        side === "left"
-          ? "-left-1 any-pointer-coarse:-left-2"
-          : "-right-1 any-pointer-coarse:-right-2",
+        "group absolute inset-y-0 z-40 w-1 cursor-col-resize touch-none select-none any-pointer-coarse:w-2",
+        side === "left" ? "left-0" : "right-0",
         className,
       )}
       {...handlers}
     >
       <span
         aria-hidden
-        className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-transparent transition-colors duration-150 group-hover:bg-border group-focus-visible:bg-primary/60 group-active:bg-primary/60"
+        className={cn(
+          "pointer-events-none absolute inset-y-0 w-px bg-transparent transition-colors duration-150 group-hover:bg-border group-focus-visible:bg-primary/60 group-active:bg-primary/60",
+          side === "left" ? "left-0 -translate-x-1/2" : "right-0 translate-x-1/2",
+        )}
       />
     </div>
   );

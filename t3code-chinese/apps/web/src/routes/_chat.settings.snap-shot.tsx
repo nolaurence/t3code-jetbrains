@@ -7,6 +7,6 @@ function SettingsSnapShotRoute() {
   return <SnapShotSettings />;
 }
 
-export const Route = createFileRoute("/_chat/settings/snap-shot")({
-  component: isJetBrainsBuild ? undefined : SettingsSnapShotRoute,
-});
+export const Route = createFileRoute("/_chat/settings/snap-shot")(
+  isJetBrainsBuild ? {} : { component: SettingsSnapShotRoute },
+);

@@ -25,7 +25,11 @@ export function CloudAuthProvider(props: { readonly children: ReactNode }) {
   }
 
   return (
-    <ClerkProvider publishableKey={publishableKey} tokenCache={tokenCache}>
+    <ClerkProvider
+      telemetry={{ disabled: true }}
+      publishableKey={publishableKey}
+      tokenCache={tokenCache}
+    >
       {props.children}
     </ClerkProvider>
   );

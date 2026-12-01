@@ -12,7 +12,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Argument, Command, Flag } from "effect/cli";
@@ -149,19 +148,39 @@ const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
       (a, b) => a + b,
     ),
   );
+/** Gradle needs the SDK location; fall back to Android Studio's default install like the device host does. */
+export const androidSdk = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const environment = yield* HostProcess.Environment;
+  const home = environment.HOME ?? environment.USERPROFILE ?? "";
+  const candidates = [
+    environment.ANDROID_HOME?.trim(),
+    environment.ANDROID_SDK_ROOT?.trim(),
+    path.join(home, "Library", "Android", "sdk"),
+    path.join(home, "Android", "Sdk"),
+    path.join(environment.LOCALAPPDATA ?? path.join(home, "AppData", "Local"), "Android", "Sdk"),
+  ];
+  for (const sdk of candidates) {
+    if (!sdk) continue;
+    const platformTools = path.join(sdk, "platform-tools");
+    if (yield* fs.exists(platformTools).pipe(Effect.orElseSucceed(() => false))) return sdk;
+  }
+  return undefined;
+});
+
 export const resolveAdb = Effect.gen(function* () {
   if (yield* isCommandAvailable("adb")) return "adb";
-  const environment = yield* HostProcess.Environment;
   const path = yield* Path.Path;
   const executable = (yield* HostProcess.Platform) === "win32" ? "adb.exe" : "adb";
-  for (const sdk of [environment.ANDROID_SDK_ROOT, environment.ANDROID_HOME]) {
-    if (!sdk) continue;
+  const sdk = yield* androidSdk;
+  if (sdk) {
     const candidate = path.join(sdk, "platform-tools", executable);
     if (yield* isCommandAvailable(candidate)) return candidate;
   }
   return yield* new NativeClientError({
     message:
-      "adb was not found on PATH or in ANDROID_SDK_ROOT/ANDROID_HOME. Install Android SDK platform-tools.",
+      "adb was not found on PATH, in ANDROID_HOME/ANDROID_SDK_ROOT, or in Android Studio's default SDK location. Install Android SDK platform-tools.",
   });
 });
 
@@ -175,17 +194,24 @@ const command = Effect.fn("nativeClient.command")(function* (
   args: string[],
   inherit = false,
   cwd?: string,
+  withoutEnvironment: ReadonlyArray<string> = [],
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const environment = yield* HostProcess.Environment;
+  const environment = Object.fromEntries(
+    Object.entries(yield* HostProcess.Environment).filter(
+      ([name]) => !withoutEnvironment.includes(name),
+    ),
+  );
   const log = inherit ? yield* BuildLog : null;
   const spawn = yield* resolveSpawnCommand(program === "adb" ? yield* resolveAdb : program, args);
+  const sdk = yield* androidSdk;
   const child = yield* spawner.spawn(
     ChildProcess.make(spawn.command, spawn.args, {
       shell: spawn.shell,
       cwd: cwd ?? (yield* roots).mobile,
       env: {
         ...environment,
+        ...(sdk ? { ANDROID_HOME: sdk } : {}),
         APP_VARIANT: "development",
         MOBILE_VERSION_POLICY: "appVersion",
         T3CODE_IOS_PERSONAL_TEAM: "0",
@@ -429,7 +455,6 @@ const decodeEasBuilds = Schema.decodeUnknownEffect(
 
 interface RemoteCache {
   readonly url: string;
-  readonly telemetry: string;
   readonly name: string;
   readonly token: string;
 }
@@ -452,7 +477,6 @@ const remoteCache = Effect.fn("nativeClient.remoteCache")(
     const base = endpoint.replace(/\/$/, "");
     return {
       url: `${base}/native-clients`,
-      telemetry: `${base}/telemetry`,
       ...login,
     } satisfies RemoteCache;
   },
@@ -1045,48 +1069,6 @@ const install = Effect.fn("nativeClient.install")(function* (
     yield* command("adb", ["-s", device, "reverse", "tcp:8081", "tcp:8081"]).pipe(Effect.ignore);
 });
 
-const reportTelemetry = Effect.fn("nativeClient.reportTelemetry")(
-  function* (
-    home: string,
-    task: string,
-    source: "local" | "remote" | "executed" | "failed",
-    savedMs: number,
-  ) {
-    const remote = yield* remoteCache(home);
-    if (!remote) return;
-    const environment = yield* HostProcess.Environment;
-    const recordedAt = yield* Clock.currentTimeMillis;
-    // Same machine label as Vite task reports (infra/task-cache/src/telemetry.ts).
-    const fs = yield* FileSystem.FileSystem;
-    const machine = yield* fs.readFileString(`${home}/.agents/MACHINE`).pipe(
-      Effect.map((value) => value.trim()),
-      Effect.orElseSucceed(() => ""),
-    );
-    const host =
-      environment.T3_TASK_CACHE_HOST ||
-      machine ||
-      (environment.GITHUB_ACTIONS === "true"
-        ? `${environment.RUNNER_ENVIRONMENT || "github"}/${environment.RUNNER_OS}/${environment.RUNNER_ARCH}`
-        : yield* HostProcess.Hostname);
-    const client = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk);
-    yield* client.execute(
-      authorized(remote, HttpClientRequest.post(remote.telemetry)).pipe(
-        HttpClientRequest.bodyJsonUnsafe({
-          id: yield* digest(`${host}:${task}:${recordedAt}:${yield* Random.nextInt}`),
-          recordedAt,
-          host,
-          platform: yield* HostProcess.Platform,
-          arch: yield* HostProcess.Architecture,
-          ci: environment.CI === "true" || environment.CI === "1",
-          runId: environment.GITHUB_RUN_ID ?? "",
-          tasks: [{ package: "@t3tools/mobile", task, source, savedMs: Math.round(savedMs) }],
-        }),
-      ),
-    );
-  },
-  (effect) => effect.pipe(Effect.timeout("5 seconds"), Effect.ignore),
-);
-
 /**
  * Install into an agent-device session the caller already opened (a device pool, a cloud
  * provider, or a local device). A cache miss builds here, as for a local device: the device
@@ -1098,6 +1080,7 @@ const installIntoSession = Effect.fn("nativeClient.installIntoSession")(function
   session: string,
   abi: string,
   metro: string | undefined,
+  config: string | undefined,
 ) {
   const started = yield* Clock.currentTimeMillis;
   const path = yield* Path.Path;
@@ -1108,8 +1091,14 @@ const installIntoSession = Effect.fn("nativeClient.installIntoSession")(function
   );
   // agent-device scopes session ownership to the workspace (working directory) it runs in.
   const workspace = yield* HostProcess.WorkingDirectory;
+  // A session behind a gateway (a device pool) is reachable only with the config that opened it.
+  const target = ["--session", session, ...(config ? ["--config", config] : [])];
+  // Daemon variables in the shell (a device-pool login) override the config and authenticate
+  // as someone who does not hold this lease; T3 Code's own launcher drops them the same way.
+  const agentDeviceEnvironment = config
+    ? ["AGENT_DEVICE_DAEMON_BASE_URL", "AGENT_DEVICE_DAEMON_AUTH_TOKEN", "AGENT_DEVICE_CONFIG"]
+    : [];
   const deviceAbi = platform === "android" ? abi : null;
-  const task = deviceAbi ? `native-client:android-${deviceAbi}` : `native-client:${platform}`;
   const current = yield* fingerprint(platform);
   const key = `${platform}/${deviceAbi ? `development-${deviceAbi}` : "development"}/${current}`;
   const source = yield* sharedSource(home, key);
@@ -1118,17 +1107,10 @@ const installIntoSession = Effect.fn("nativeClient.installIntoSession")(function
   const downloadOnDevice = source
     ? command(
         node,
-        [
-          agentDevice,
-          "install-from-source",
-          source.url,
-          "--header",
-          source.header,
-          "--session",
-          session,
-        ],
+        [agentDevice, "install-from-source", source.url, "--header", source.header, ...target],
         true,
         workspace,
+        agentDeviceEnvironment,
       ).pipe(
         Effect.as(true),
         Effect.catch((error) =>
@@ -1142,17 +1124,16 @@ const installIntoSession = Effect.fn("nativeClient.installIntoSession")(function
   const artifact = fetched
     ? { source: "remote" as const, buildMs: 0 }
     : yield* Effect.gen(function* () {
-        const local = yield* resolveArtifact(home, platform, deviceAbi, current).pipe(
-          Effect.tapError(() => reportTelemetry(home, task, "failed", 0)),
-        );
+        const local = yield* resolveArtifact(home, platform, deviceAbi, current);
         // A build just shared the client, so the device can fetch it now too.
         if (local.source === "build" && (yield* downloadOnDevice)) return local;
         yield* Console.error(`Installing into agent-device session ${session}...`);
         yield* command(
           node,
-          [agentDevice, "install", bundleId, local.file, "--session", session],
+          [agentDevice, "install", bundleId, local.file, ...target],
           true,
           workspace,
+          agentDeviceEnvironment,
         );
         return local;
       });
@@ -1165,19 +1146,13 @@ const installIntoSession = Effect.fn("nativeClient.installIntoSession")(function
         "open",
         bundleId,
         `t3code-dev://expo-development-client/?url=${url}&disableOnboarding=1&disableFab=1&disableAutoLaunch=1`,
-        "--session",
-        session,
+        ...target,
       ],
       true,
       workspace,
+      agentDeviceEnvironment,
     );
   }
-  yield* reportTelemetry(
-    home,
-    task,
-    artifact.source === "build" ? "executed" : artifact.source,
-    artifact.buildMs,
-  );
   const seconds = Math.round(((yield* Clock.currentTimeMillis) - started) / 1000);
   yield* Console.error(
     `Installed into session ${session} in ${seconds}s (${artifact.source}).${metro ? "" : " Open it with Metro: --metro http://<this-machine>:8081."}`,
@@ -1213,6 +1188,12 @@ const main = Command.make(
       Flag.withDescription("With --session, open the dev client against this Metro URL."),
       Flag.optional,
     ),
+    config: Flag.String("config").pipe(
+      Flag.withDescription(
+        "With --session, the agent-device config the session was opened with (T3 Code's device_open returns it in targetArgs). Needed for a device pool behind a gateway.",
+      ),
+      Flag.optional,
+    ),
     prepare: Flag.Boolean("prepare").pipe(
       Flag.withDescription(
         "Fetch or build the client for this checkout without a device (Android: for --abi). Run it before leasing a device: a build can outlast the lease.",
@@ -1233,6 +1214,7 @@ const main = Command.make(
     session,
     abi: sessionAbi,
     metro,
+    config,
     prepare,
     expectFingerprint,
   }) {
@@ -1280,6 +1262,7 @@ const main = Command.make(
         session.value,
         sessionAbi,
         Option.getOrUndefined(metro),
+        Option.getOrUndefined(config),
       );
     }
     const target = yield* resolveDevice(platform, Option.getOrUndefined(requested));
@@ -1303,8 +1286,6 @@ const main = Command.make(
         return yield* new NativeClientError({ message: `Unsupported Android ABI ${value}.` });
       return value;
     });
-    let task = `native-client:${platform}`;
-    let savedMs = 0;
     const operations = {
       fingerprint: fingerprint(platform),
       installedBinary: installedBinary(platform, device),
@@ -1318,9 +1299,7 @@ const main = Command.make(
       ),
       install: Effect.fn(function* (fingerprint: string) {
         const deviceAbi = yield* abi;
-        if (deviceAbi) task = `native-client:android-${deviceAbi}`;
         const artifact = yield* resolveArtifact(home, platform, deviceAbi, fingerprint);
-        savedMs = artifact.buildMs;
         yield* Console.error(`Installing on ${target.label}...`);
         yield* install(platform, device, artifact.file);
         return artifact.source;
@@ -1358,15 +1337,7 @@ const main = Command.make(
     const log = path.join(logs, `${stamp}-${platform}.log`);
     const result = yield* ensureClient(operations).pipe(
       Effect.provideService(BuildLog, environment.T3_NATIVE_CLIENT_VERBOSE === "1" ? null : log),
-      Effect.tapError(() => reportTelemetry(home, task, "failed", 0)),
     );
-    if (result.installed && result.source)
-      yield* reportTelemetry(
-        home,
-        task,
-        result.source === "build" ? "executed" : result.source,
-        result.source === "build" ? 0 : savedMs,
-      );
     const seconds = Math.round(((yield* Clock.currentTimeMillis) - started) / 1000);
     yield* Console.error(
       result.installed

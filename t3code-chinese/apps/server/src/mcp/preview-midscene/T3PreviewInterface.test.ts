@@ -23,7 +23,6 @@ const snapshot: PreviewAutomationSnapshot = {
   title: "Example",
   loading: false,
   visibleText: "Example",
-  interactiveElements: [],
   accessibilityTree: null,
   consoleEntries: [],
   networkEntries: [],

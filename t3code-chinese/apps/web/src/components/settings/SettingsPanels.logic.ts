@@ -1,3 +1,4 @@
+import { chatWorkspacePanelsEnabled } from "~/jetbrains";
 import type {
   BackgroundActivityProfile,
   BackgroundActivitySettings,
@@ -8,7 +9,11 @@ import type {
   SidebarProjectGroupingMode,
   UnifiedSettings,
 } from "@t3tools/contracts";
-import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  DEFAULT_UNIFIED_SETTINGS,
+  MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
+  MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
+} from "@t3tools/contracts/settings";
 import {
   getBackgroundActivityBaseProfile,
   normalizeBackgroundActivitySettings,
@@ -17,8 +22,9 @@ import {
 } from "@t3tools/shared/backgroundActivitySettings";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
+import { msg } from "gt-react";
 
-import type { Translate } from "../../i18n";
+import { m, type MessageResolver } from "../../i18n/messages";
 
 export function isProjectGroupingEnabled(mode: SidebarProjectGroupingMode): boolean {
   return mode !== "separate";
@@ -88,26 +94,25 @@ type TypographySettings = Pick<
 
 export function getChangedTypographySettingLabels(
   settings: TypographySettings,
-  t?: Translate,
-  includeTerminal = true,
+  resolve: MessageResolver = m,
 ): string[] {
   return [
     ...(settings.fontFamilySans !== DEFAULT_UNIFIED_SETTINGS.fontFamilySans ||
     settings.fontSizeInterface !== DEFAULT_UNIFIED_SETTINGS.fontSizeInterface
-      ? [t?.("settings.typography.interfaceFont") ?? "Interface font"]
+      ? [resolve(msg("Interface font"))]
       : []),
     ...(settings.fontFamilyComposer !== DEFAULT_UNIFIED_SETTINGS.fontFamilyComposer ||
     settings.fontSizePrompt !== DEFAULT_UNIFIED_SETTINGS.fontSizePrompt
-      ? [t?.("settings.typography.promptFont") ?? "Prompt font"]
+      ? [resolve(msg("Prompt font"))]
       : []),
     ...(settings.fontFamilyCode !== DEFAULT_UNIFIED_SETTINGS.fontFamilyCode ||
     settings.fontSizeCode !== DEFAULT_UNIFIED_SETTINGS.fontSizeCode
-      ? [t?.("settings.typography.codeFont") ?? "Code font"]
+      ? [resolve(msg("Code font"))]
       : []),
-    ...(includeTerminal &&
+    ...(chatWorkspacePanelsEnabled &&
     (settings.fontFamilyTerminal !== DEFAULT_UNIFIED_SETTINGS.fontFamilyTerminal ||
       settings.fontSizeTerminal !== DEFAULT_UNIFIED_SETTINGS.fontSizeTerminal)
-      ? [t?.("settings.typography.terminalFont") ?? "Terminal font"]
+      ? [resolve(msg("Terminal font"))]
       : []),
   ];
 }
@@ -141,7 +146,7 @@ function isSamePreviewViewport(
 
 export function getChangedBrowserSettingLabels(
   settings: BrowserDefaultSettings,
-  t?: Translate,
+  resolve: MessageResolver = m,
 ): string[] {
   return [
     ...(isSamePreviewViewport(
@@ -149,37 +154,31 @@ export function getChangedBrowserSettingLabels(
       DEFAULT_UNIFIED_SETTINGS.browserDefaultViewport,
     )
       ? []
-      : [t?.("settings.restore.browserViewport") ?? "Browser viewport"]),
+      : [resolve(msg("Browser viewport"))]),
     ...(settings.browserDefaultZoomFactor !== DEFAULT_UNIFIED_SETTINGS.browserDefaultZoomFactor
-      ? [t?.("settings.restore.browserZoom") ?? "Browser zoom"]
+      ? [resolve(msg("Browser zoom"))]
       : []),
     ...(settings.browserDefaultAppearance !== DEFAULT_UNIFIED_SETTINGS.browserDefaultAppearance
-      ? [t?.("settings.restore.browserAppearance") ?? "Browser appearance"]
+      ? [resolve(msg("Browser appearance"))]
       : []),
     ...(settings.browserRecordingFrameRate !== DEFAULT_UNIFIED_SETTINGS.browserRecordingFrameRate
-      ? [t?.("settings.restore.recordingFrameRate") ?? "Recording frame rate"]
+      ? [resolve(msg("Recording frame rate"))]
       : []),
-    ...(settings.browserRecordingShowKeyPresses !==
-    DEFAULT_UNIFIED_SETTINGS.browserRecordingShowKeyPresses
-      ? [t?.("settings.restore.recordingKeyPresses") ?? "Recording key presses"]
-      : []),
-    ...(settings.browserRecordingShowMousePresses !==
-    DEFAULT_UNIFIED_SETTINGS.browserRecordingShowMousePresses
-      ? [t?.("settings.restore.recordingMousePresses") ?? "Recording mouse presses"]
-      : []),
+    ...(settings.browserRecordingShowKeyPresses ? [resolve(msg("Recording key presses"))] : []),
+    ...(settings.browserRecordingShowMousePresses ? [resolve(msg("Recording mouse presses"))] : []),
     ...(settings.browserLinkTarget !== DEFAULT_UNIFIED_SETTINGS.browserLinkTarget
-      ? [t?.("settings.restore.openLinksIn") ?? "Open links in"]
+      ? [resolve(msg("Open links in"))]
       : []),
     ...(settings.browserSearchEngine !== DEFAULT_UNIFIED_SETTINGS.browserSearchEngine ||
     settings.browserCustomSearchUrl !== DEFAULT_UNIFIED_SETTINGS.browserCustomSearchUrl
-      ? ["Search engine"]
+      ? [resolve(msg("Search engine"))]
       : []),
     ...(settings.browserAutoShowFloatingPreview !==
     DEFAULT_UNIFIED_SETTINGS.browserAutoShowFloatingPreview
-      ? [t?.("settings.restore.floatingPreview") ?? "Floating preview"]
+      ? [resolve(msg("Floating preview"))]
       : []),
     ...(settings.pullRequestLinksOpenInApp !== DEFAULT_UNIFIED_SETTINGS.pullRequestLinksOpenInApp
-      ? ["Open pull requests in T3 Code"]
+      ? [resolve(msg("Open pull requests in T3 Code"))]
       : []),
   ];
 }
@@ -286,4 +285,74 @@ export function backgroundActivityOverrideSettings(
       overrides: nextOverrides as BackgroundActivitySettings["overrides"],
     },
   };
+}
+
+/**
+ * Saving a shorter age settles threads at once, so typing stays in `draft` until the edit is
+ * finished. `pending` is the submission in flight; `saved` is the only value a draft falls back to.
+ */
+export interface AutoSettleDaysField {
+  readonly saved: number;
+  readonly draft: string;
+  readonly dirty: boolean;
+  readonly pending: number | null;
+  readonly revision: number;
+}
+
+export function autoSettleDaysField(saved: number): AutoSettleDaysField {
+  return { saved, draft: String(saved), dirty: false, pending: null, revision: 0 };
+}
+
+export function syncAutoSettleDaysField(
+  field: AutoSettleDaysField,
+  saved: number,
+): AutoSettleDaysField {
+  // An earlier save can be confirmed while a later one is still in flight.
+  const pending = field.pending === saved ? null : field.pending;
+  if (field.saved === saved && pending === field.pending) return field;
+  return {
+    ...field,
+    saved,
+    pending,
+    draft: field.dirty ? field.draft : String(pending ?? saved),
+  };
+}
+
+export function editAutoSettleDaysField(
+  field: AutoSettleDaysField,
+  draft: string,
+): AutoSettleDaysField {
+  return { ...field, draft, dirty: true };
+}
+
+export function cancelAutoSettleDaysField(field: AutoSettleDaysField): AutoSettleDaysField {
+  return { ...field, draft: String(field.pending ?? field.saved), dirty: false };
+}
+
+export function commitAutoSettleDaysField(field: AutoSettleDaysField): {
+  readonly field: AutoSettleDaysField;
+  readonly submit: number | null;
+} {
+  const current = field.pending ?? field.saved;
+  const days = field.draft.trim() === "" ? Number.NaN : Number(field.draft);
+  if (
+    !Number.isInteger(days) ||
+    days < MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS ||
+    days > MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS
+  ) {
+    return { field: { ...field, draft: String(current), dirty: false }, submit: null };
+  }
+  const settled = { ...field, draft: String(days), dirty: false };
+  // An edit ending on the saved value is sent again: a save can land on the shown environment
+  // and fail on another, and retyping the number is how it is retried.
+  if (!field.dirty || days === field.pending) return { field: settled, submit: null };
+  return { field: { ...settled, pending: days, revision: field.revision + 1 }, submit: days };
+}
+
+export function failAutoSettleDaysField(
+  field: AutoSettleDaysField,
+  revision: number,
+): AutoSettleDaysField {
+  if (field.revision !== revision) return field;
+  return { ...field, pending: null, draft: field.dirty ? field.draft : String(field.saved) };
 }

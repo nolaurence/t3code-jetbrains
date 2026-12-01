@@ -4,7 +4,14 @@ import {
   managedEndpointHostname,
   isManagedEndpointHostname,
   relayOwnsManagedEndpointZone,
+  RELAY_WORKER_OBSERVABILITY,
 } from "./deploymentConfig.ts";
+
+describe("relay Worker observability", () => {
+  it("disables Cloudflare Workers log and trace export", () => {
+    expect(RELAY_WORKER_OBSERVABILITY.enabled).toBe(false);
+  });
+});
 
 describe("relayOwnsManagedEndpointZone", () => {
   it("keeps the shared Cloudflare zone owned by production", () => {
