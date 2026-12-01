@@ -1,6 +1,5 @@
 import { githubKeys } from "../vendor/vite-plus-remote-cache-cloudflare/src/auth.ts";
 
-export { cborResponse } from "../vendor/vite-plus-remote-cache-cloudflare/src/cbor.ts";
 export {
   cleanup,
   getScope,
@@ -18,4 +17,4 @@ export { Observations } from "../vendor/vite-plus-remote-cache-cloudflare/src/ob
 
 export const keys = githubKeys();
 
-export { authorizeCacheWrite, authorizeTelemetry } from "./telemetryAuth.ts";
+export { authorizeCacheWrite } from "./cacheWriteAuth.ts";
